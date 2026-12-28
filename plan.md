@@ -1,78 +1,90 @@
 # Project Allocation System: plan.md
 
 ## Context
-Academic departments need to allocate project teams to faculty guides. The system covers team formation, guide preferences, allocation, reviews, documents, marks and reports. Roles are Admin/HOD, Faculty (guide) and Student. Stack: **Next.js on Vercel + Supabase** (Postgres, Auth, Storage, RLS).
+Academic departments need to allocate project teams to faculty guides. **Version 1** does this with an AI agent that matches each team's topic to the guides' research areas. Roles are Admin/HOD, Faculty (guide) and Student. Stack: **Next.js on Vercel + Supabase** (Postgres, Auth, RLS) **+ Claude API**.
+
+## Version 1 scope
+**In:** login and roles, batch/student/faculty management, team formation, topic submission, AI guide suggestions, guide accept/reject, HOD final approval.
+
+**Later:** reviews, progress tracking, marks and feedback, document upload, Excel/PDF reports, notifications.
 
 ## Roles
-- **Admin/HOD**: sets up batches and guides, approves allocations, views reports.
-- **Faculty**: sets topic areas and capacity, accepts or rejects teams, reviews progress, gives marks.
-- **Student**: forms a team, submits preferences, uploads documents, views marks and feedback.
+- **Admin/HOD**: sets up batches and guides, gives final approval, handles teams the agent can't place.
+- **Faculty**: sets research areas and capacity, accepts or rejects teams.
+- **Student**: forms a team, submits a topic, chooses one of the suggested guides.
+
+## Workflow
+1. HOD creates a batch and imports students and faculty.
+2. Each guide enters research areas and capacity.
+3. A team (2–4 members, one leader) submits a topic title and short description.
+4. The agent suggests up to 3 guides, each with a reason.
+5. The leader chooses one. That request holds one of the guide's slots.
+6. The guide accepts or rejects.
+   - **Reject:** the slot is freed and the agent suggests again, leaving out every guide who rejected this team.
+7. The HOD gives final approval, or sends the team back with a comment. A guide the HOD sends a team back from is also left out.
+
+Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guide` → `pending_hod` → `approved`. If nobody is eligible or the agent fails: `needs_hod`, where the HOD assigns a guide by hand.
+
+## The AI agent
+**Job:** rank the eligible guides for one team's topic and explain each choice. It only suggests. It can't send a request, change a slot or approve anything.
+
+**How one run works** (server side, `lib/agent/suggest-guides.ts`):
+1. Code reads the topic and builds the eligible list: guides with a free slot who haven't rejected this team (or been ruled out by the HOD).
+2. Claude receives the topic and each eligible guide's ID and research areas. No names, emails or roll numbers are added.
+3. Claude returns up to 3 guide IDs in order, each with a match level (strong, partial, weak) and a one-to-two sentence reason.
+4. Code checks every ID against the eligible list, drops duplicates and saves the result.
+
+**Rules**
+- Code counts slots and applies exclusions; the model only judges topic fit.
+- Fewer than 3 eligible guides means fewer suggestions. A weak match is labelled weak, not dressed up.
+- Zero eligible guides, or a failed or invalid response: the team goes to `needs_hod`.
+- Topic text is written by students, so the prompt treats it as data. The ID check stops it from adding a guide who isn't eligible, but it could still try to sway the ranking, which the HOD reviews.
+
+**Claude API settings**
+- Official TypeScript SDK (`@anthropic-ai/sdk`), model `claude-opus-5-6`, effort `medium`.
+- Structured output (JSON schema). Use the result only when `stop_reason` is `end_turn`.
+- Server-side refusal fallbacks enabled.
+- `ANTHROPIC_API_KEY` stays in server environment variables.
+- One API call per run. It needs no tools because the code already has all the data.
+- This model requires 30-day data retention; confirm the college accepts that for topic text.
 
 ## Stack mapping
 - Supabase Auth replaces `users.password_hash`. A `profiles` table (id, email, role) links to `auth.users`.
-- RLS enforces roles: students see only their team, faculty only their allocated teams, admin everything.
-- Supabase Storage (private bucket, signed URLs) holds abstract, report and PPT files.
-- Allocation runs as a Postgres function (`run_allocation`) in one transaction so a guide can't be overbooked.
-- Next.js route handlers produce Excel (`exceljs`) and PDF (`pdfkit`) exports.
-
-## Modules
-1. Login and role-based access (middleware guards, `/admin`, `/faculty`, `/student`).
-2. Student, faculty and batch management (CRUD + CSV import; accounts created server-side with the service-role key).
-3. Team formation (2–4 members, one leader).
-4. Topic proposal and guide preference (up to 3 choices).
-5. Guide allocation: manual approval, or auto-allocation by preference and capacity.
-6. Review scheduling and progress tracking (Review 1, 2, Final).
-7. Document upload (abstract, report, PPT).
-8. Marks and feedback entry by the guide.
-9. Reports: guide-wise load, unallocated teams, final marks (Excel/PDF).
+- RLS enforces roles: students see only their team, faculty only teams that requested them, admin everything.
+- Slots are reserved by a Postgres function (`request_guide`) in one transaction, so a guide can't be overbooked.
+- Status changes go through server-side functions, so a client can't set `approved` itself.
 
 ## Database
-Spec tables plus additions:
-- `profiles` (replaces users), `students`, `faculty`, `teams`, `team_members`, `guide_preferences`, `allocations`, `reviews`, `documents`.
-- **Added `batches`** (year, semester, active flag), with `batch_id` on students, teams and allocations.
+- `profiles`, `batches` (year, semester, active flag), `students`, `faculty` (research areas, capacity), `teams` (topic, description, status), `team_members`.
+- `suggestions`: team, run number, guide, rank, match level, reason, model used.
+- `guide_requests`: team, guide, status (pending, accepted, rejected, sent back, approved), comment.
 - Constraints:
-  - Team size 2–4 enforced before submission (trigger).
-  - One team per student per batch.
-  - The leader must be a member of their own team.
-  - Preference rank 1–3, unique per team, no duplicate guides.
-  - One allocation per team.
-  - `reviews.review_no` in (1, 2, 3 = final), with a `max_marks` per review type.
-- Allocation statuses: pending → approved by admin; guide accepts or rejects; a rejection returns the team to the pool.
+  - Team size 2–4 enforced before topic submission.
+  - One team per student per batch; the leader is a member of the team.
+  - At most one active guide request per team.
+  - Free slots = capacity − requests that are pending, accepted or approved.
 
-## Allocation logic
-Spec version (greedy): go through teams in order, try rank 1, 2, then 3, assign if the guide has capacity. Leftovers go to the admin for manual assignment.
-
-Recommended refinements (pending decision):
-- **Round-by-round:** do all rank-1 requests first, then rank 2, then rank 3. This stops an early team's rank-3 pick from taking a slot another team wanted as rank 1.
-- **Dry-run preview:** the admin reviews and edits the proposed allocation before committing.
-- **Rejected-guide memory:** a guide who rejected a team is skipped for that team on re-run.
-- **Later phase:** research-area matching as a tiebreaker.
-- `lib/allocation.ts` is a pure function with unit tests, called by the Postgres RPC logic.
-
-## Gaps found in the spec
-Missing batch table, no team-size or leader enforcement, undefined allocation status values, no marks scale, and no rule for what happens after a guide rejects a team. All are covered above.
-
-## Optional extras (later)
-Notifications on allocation/accept/reject, audit log, review-deadline reminders, duplicate-topic warning.
-
-## Open decisions
-1. One department or several? **Decided: one department.**
-2. Admin-created student accounts, or self-signup?
-3. Plain greedy or round-by-round allocation?
-4. Research-area matching now or later?
-5. Marks: one scale for all reviews, or weighted for the final?
-
-**Decided: defaults used** (one department, admin-created accounts, round-by-round with dry-run, research-area matching later, `max_marks` per review type).
+## Screens
+- `/admin`: batches, CSV import, approval queue with the agent's reasons, teams without a guide.
+- `/faculty`: research areas and capacity, incoming requests.
+- `/student`: team, topic, suggested guides, status.
 
 ## Files (when building)
-`package.json`, `middleware.ts`, `.env.example`, `lib/supabase/{client,server,admin}.ts`, `lib/allocation.ts`, `lib/exports.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/reports/[type]/route.ts`, `supabase/migrations/0001_init.sql`, `supabase/seed.sql`, `README.md`.
+`package.json`, `middleware.ts`, `.env.example`, `lib/supabase/{client,server,admin}.ts`, `lib/agent/{suggest-guides,eligibility}.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/teams/[id]/suggest/route.ts`, `supabase/migrations/0001_init.sql`, `supabase/seed.sql`, `README.md`.
 
 ## Setup and deploy
-Creating the Supabase and Vercel projects and setting env vars are outward-facing, so confirm before doing them. Build and test locally first.
+Creating the Supabase and Vercel projects, getting a Claude API key and setting env vars are outward-facing, so confirm before doing them. API calls are billed per use. Build and test locally first.
 
 ## Verification
-- Vitest unit tests for allocation: capacity respected, rank fallback, leftovers unallocated, deterministic order.
-- Team-size validation tests (1 and 5 members rejected, 2–4 accepted).
-- Local end-to-end walkthrough: batch → team → preferences → auto-allocation → guide accepts → marks → upload → Excel/PDF export.
-- RLS checks: a student can't read another team, and a faculty member can't edit another guide's marks.
+- Unit tests: full guides and rejected guides are never eligible; unknown or duplicate IDs are dropped; a failed response leads to `needs_hod`. These mock the API.
+- Matching check: about 20 sample topics with the guides a faculty member would expect, run against the real model (billed).
+- Database tests: two teams can't take a guide's last slot; a student can't read another team or approve their own.
+- Team-size tests (1 and 5 members rejected, 2–4 accepted).
+- Local end-to-end: batch → team → topic → suggestions → reject → new suggestions → accept → HOD approval.
 - `next build`, then a Vercel preview smoke test.
+
+## Decisions
+- One department.
+- Admin-created accounts.
+- AI matching replaces the three manual preferences and greedy auto-allocation.
+- The team leader chooses from the 3 suggestions, and HOD approval comes after the guide accepts.
