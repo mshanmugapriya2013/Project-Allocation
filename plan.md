@@ -1,7 +1,7 @@
 # Project Allocation System: plan.md
 
 ## Context
-Academic departments need to allocate project teams to faculty guides. **Version 1** does this with an AI agent that matches each team's topic to the guides' research areas. Roles are Admin/HOD, Faculty (guide) and Student. Stack: **Next.js on Vercel + Supabase** (Postgres, Auth, RLS) **+ Claude API**.
+Academic departments need to allocate project teams to faculty guides. **Version 1** does this with an AI agent that matches each team's topic to the guides' research areas. Roles are Admin/HOD, Faculty (guide) and Student. Stack: **Next.js on Vercel + Neon** (Postgres, Managed Better Auth) **+ Claude API**.
 
 ## Version 1 scope
 **In:** login and roles, batch/student/faculty management, team formation, topic submission, AI guide suggestions, guide accept/reject, HOD final approval.
@@ -49,10 +49,14 @@ Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guid
 - This model requires 30-day data retention; confirm the college accepts that for topic text.
 
 ## Stack mapping
-- Supabase Auth replaces `users.password_hash`. A `profiles` table (id, email, role) links to `auth.users`.
-- RLS enforces roles: students see only their team, faculty only teams that requested them, admin everything.
+- Neon Postgres holds all data, queried only from server code (`@neondatabase/serverless`).
+- Neon's Managed Better Auth replaces `users.password_hash`. It keeps accounts in the `neon_auth` schema; a `profiles` table (user id, role) links to them.
+- The first admin is set in the Neon Console. Admin-created accounts use the auth admin plugin.
+- **Access rules live in server code.** A direct connection as the database owner skips row-level security, so every query and action checks the signed-in user's role and team: students see only their team, faculty only teams that requested them, admin everything.
 - Slots are reserved by a Postgres function (`request_guide`) in one transaction, so a guide can't be overbooked.
 - Status changes go through server-side functions, so a client can't set `approved` itself.
+- When document upload arrives (later phase), Neon Object Storage can hold the files.
+- **To confirm early:** Neon's docs show admin user creation from the browser only. Check that CSV import can create accounts before building on it.
 
 ## Database
 - `profiles`, `batches` (year, semester, active flag), `students`, `faculty` (research areas, capacity), `teams` (topic, description, status), `team_members`.
@@ -70,15 +74,16 @@ Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guid
 - `/student`: team, topic, suggested guides, status.
 
 ## Files (when building)
-`package.json`, `middleware.ts`, `.env.example`, `lib/supabase/{client,server,admin}.ts`, `lib/agent/{suggest-guides,eligibility}.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/teams/[id]/suggest/route.ts`, `supabase/migrations/0001_init.sql`, `supabase/seed.sql`, `README.md`.
+`package.json`, `proxy.ts` (`middleware.ts` before Next.js 16), `.env.example`, `lib/db.ts`, `lib/auth/{client,server,guards}.ts`, `lib/agent/{suggest-guides,eligibility}.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/auth/[...path]/route.ts`, `app/api/teams/[id]/suggest/route.ts`, `db/migrations/0001_init.sql`, `db/seed.sql`, `README.md`.
 
 ## Setup and deploy
-Creating the Supabase and Vercel projects, getting a Claude API key and setting env vars are outward-facing, so confirm before doing them. API calls are billed per use. Build and test locally first.
+Creating the Neon and Vercel projects, getting a Claude API key and setting env vars are outward-facing, so confirm before doing them. API calls are billed per use. Build and test locally first.
 
 ## Verification
 - Unit tests: full guides and rejected guides are never eligible; unknown or duplicate IDs are dropped; a failed response leads to `needs_hod`. These mock the API.
 - Matching check: about 20 sample topics with the guides a faculty member would expect, run against the real model (billed).
-- Database tests: two teams can't take a guide's last slot; a student can't read another team or approve their own.
+- Database tests: two teams can't take a guide's last slot.
+- Access tests for every server route: a student can't read another team or approve their own, and faculty can't act on another guide's request.
 - Team-size tests (1 and 5 members rejected, 2–4 accepted).
 - Local end-to-end: batch → team → topic → suggestions → reject → new suggestions → accept → HOD approval.
 - `next build`, then a Vercel preview smoke test.
