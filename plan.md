@@ -26,27 +26,44 @@ Academic departments need to allocate project teams to faculty guides. **Version
 Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guide` → `pending_hod` → `approved`. If nobody is eligible or the agent fails: `needs_hod`, where the HOD assigns a guide by hand.
 
 ## The AI agent
-**Job:** rank the eligible guides for one team's topic and explain each choice. It only suggests. It can't send a request, change a slot or approve anything.
+**Job:** for one team, look up the topic and the guides with tools, rank up to 3 and explain each choice. It only suggests. No tool can send a request, change a slot or approve anything.
 
-**How one run works** (server side, `lib/agent/suggest-guides.ts`):
-1. Code reads the topic and builds the eligible list: guides with a free slot who haven't rejected this team (or been ruled out by the HOD).
-2. Claude receives the topic and each eligible guide's ID and research areas. No names, emails or roll numbers are added.
-3. Claude returns up to 3 guide IDs in order, each with a match level (strong, partial, weak) and a one-to-two sentence reason.
-4. Code checks every ID against the eligible list, drops duplicates and saves the result.
+**Platform:** Claude Managed Agents (beta). Anthropic runs the agent loop; our server runs the tools. The agent decides which tools to call and in what order.
+
+**Tools** (custom tools, run by our server):
+
+| Tool | What it does |
+|---|---|
+| `get_team_topic` | Returns this team's topic title and description |
+| `find_eligible_guides` | Returns ID, research areas and free slots for guides who have a slot and haven't been ruled out |
+| `submit_suggestions` | Takes up to 3 guide IDs, each with a match level (strong, partial, weak) and a one-to-two sentence reason |
+
+**How one run works** (server side, `lib/agent/run-agent.ts`):
+1. The server starts a new session for the team and asks the agent for suggestions.
+2. The agent calls the tools; the server answers each call.
+3. On `submit_suggestions`, code checks every ID against the eligible list again, drops duplicates and saves the result. An invalid submission goes back to the agent as an error to correct.
+4. If the run ends without a valid submission, the team goes to `needs_hod`.
 
 **Rules**
+- The team is fixed by the server for each session. Tools take no team ID, so the agent can't read another team.
 - Code counts slots and applies exclusions; the model only judges topic fit.
-- Fewer than 3 eligible guides means fewer suggestions. A weak match is labelled weak, not dressed up.
-- Zero eligible guides, or a failed or invalid response: the team goes to `needs_hod`.
-- Topic text is written by students, so the prompt treats it as data. The ID check stops it from adding a guide who isn't eligible, but it could still try to sway the ranking, which the HOD reviews.
+- Fewer than 3 eligible guides means fewer suggestions. A weak match is labelled weak.
+- No eligible guides, a refusal, an error or a reached limit: the team goes to `needs_hod`.
+- No built-in tools (no shell, files or web) and no subagents.
+- Each run has a spending budget and a cap on tool calls.
+- Topic text is written by students, so the prompt treats it as data. It could still try to sway the ranking, which the HOD reviews.
 
 **Claude API settings**
-- Official TypeScript SDK (`@anthropic-ai/sdk`), model `claude-opus-5-6`, effort `medium`.
-- Structured output (JSON schema). Use the result only when `stop_reason` is `end_turn`.
-- Server-side refusal fallbacks enabled.
+- Official TypeScript SDK (`@anthropic-ai/sdk`), model `claude-opus-5-6`.
+- The agent is defined once in `agents/guide-matcher/` and synced with `ant apply`; each run only creates a session.
+- Sessions are created with async tools enabled.
 - `ANTHROPIC_API_KEY` stays in server environment variables.
-- One API call per run. It needs no tools because the code already has all the data.
-- This model requires 30-day data retention; confirm the college accepts that for topic text.
+
+**Costs and data**
+- A run takes several model turns, so it costs more than a single call. Session running time is billed on top of tokens.
+- Anthropic keeps session history, including topic text, until it is deleted. This doesn't qualify for zero data retention; confirm the college accepts that.
+- No names, emails or roll numbers are returned by any tool.
+- The server route must stay open while the run lasts. Check the Vercel function time limit early, and reconnect from the session history if the stream drops.
 
 ## Stack mapping
 - Neon Postgres holds all data, queried only from server code (`@neondatabase/serverless`).
@@ -60,7 +77,7 @@ Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guid
 
 ## Database
 - `profiles`, `batches` (year, semester, active flag), `students`, `faculty` (research areas, capacity), `teams` (topic, description, status), `team_members`.
-- `suggestions`: team, run number, guide, rank, match level, reason, model used.
+- `suggestions`: team, run number, guide, rank, match level, reason, model used, session ID.
 - `guide_requests`: team, guide, status (pending, accepted, rejected, sent back, approved), comment.
 - Constraints:
   - Team size 2–4 enforced before topic submission.
@@ -74,13 +91,13 @@ Team statuses: `forming` → `topic_submitted` → `suggested` → `pending_guid
 - `/student`: team, topic, suggested guides, status.
 
 ## Files (when building)
-`package.json`, `proxy.ts` (`middleware.ts` before Next.js 16), `.env.example`, `lib/db.ts`, `lib/auth/{client,server,guards}.ts`, `lib/agent/{suggest-guides,eligibility}.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/auth/[...path]/route.ts`, `app/api/teams/[id]/suggest/route.ts`, `db/migrations/0001_init.sql`, `db/seed.sql`, `README.md`.
+`package.json`, `proxy.ts` (`middleware.ts` before Next.js 16), `.env.example`, `lib/db.ts`, `lib/auth/{client,server,guards}.ts`, `agents/guide-matcher/{agent.md,environment.yaml}`, `lib/agent/{run-agent,tools,eligibility}.ts`, `app/(auth)/login`, `app/admin|faculty|student/*`, `app/api/auth/[...path]/route.ts`, `app/api/teams/[id]/suggest/route.ts`, `db/migrations/0001_init.sql`, `db/seed.sql`, `README.md`.
 
 ## Setup and deploy
 Creating the Neon and Vercel projects, getting a Claude API key and setting env vars are outward-facing, so confirm before doing them. API calls are billed per use. Build and test locally first.
 
 ## Verification
-- Unit tests: full guides and rejected guides are never eligible; unknown or duplicate IDs are dropped; a failed response leads to `needs_hod`. These mock the API.
+- Unit tests: full guides and rejected guides are never eligible; unknown or duplicate IDs are dropped; a failed run leads to `needs_hod`; tools return only this team's topic. These mock the API.
 - Matching check: about 20 sample topics with the guides a faculty member would expect, run against the real model (billed).
 - Database tests: two teams can't take a guide's last slot.
 - Access tests for every server route: a student can't read another team or approve their own, and faculty can't act on another guide's request.
